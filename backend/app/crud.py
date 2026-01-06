@@ -1,10 +1,11 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, select, update
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional, List
 from . import models, schemas
 from .config import settings
+from .security import hash_password, verify_password
 
 # Book CRUD
 def get_book(db: Session, book_id: int):
@@ -51,28 +52,71 @@ def get_user_by_email(db: Session, email: str):
     return db.query(models.User).filter(models.User.email == email).first()
 
 def create_user(db: Session, user: schemas.UserCreate):
-    db_user = models.User(**user.model_dump())
+    data = user.model_dump()
+    plain_password = data.pop("password")
+    db_user = models.User(**data, password_hash=hash_password(plain_password))
     db.add(db_user)
     db.commit()
     db.refresh(db_user)
     return db_user
+
+
+def authenticate_user(db: Session, library_card: str, password: str):
+    user = get_user_by_library_card(db, library_card)
+    if not user:
+        return None
+    if not user.password_hash or not verify_password(password, user.password_hash):
+        return None
+    return user
 
 # Loan CRUD
 def get_loan(db: Session, loan_id: int):
     return db.query(models.Loan).filter(models.Loan.id == loan_id).first()
 
 def get_user_loans(db: Session, user_id: int):
-    return db.query(models.Loan).filter(models.Loan.user_id == user_id).order_by(models.Loan.start_date.desc()).all()
+    _auto_update_overdue_status(db)
+    return (
+        db.query(models.Loan)
+        .filter(models.Loan.user_id == user_id)
+        .order_by(models.Loan.start_date.desc())
+        .all()
+    )
+
+
+def _auto_update_overdue_status(db: Session) -> int:
+    """Aggiorna automaticamente i prestiti scaduti.
+
+    In questo modo la dashboard non dipende più da una chiamata manuale.
+    """
+    today = date.today()
+    result = db.execute(
+        update(models.Loan)
+        .where(
+            and_(
+                models.Loan.status == "in_corso",
+                models.Loan.expected_return_date < today,
+            )
+        )
+        .values(status="in_ritardo")
+    )
+    db.commit()
+    return int(getattr(result, "rowcount", 0) or 0)
 
 def get_active_loans(db: Session):
+    _auto_update_overdue_status(db)
     return db.query(models.Loan).filter(
         models.Loan.status.in_(["in_corso", "in_ritardo"])
     ).all()
 
 def get_overdue_loans(db: Session):
+    _auto_update_overdue_status(db)
     today = date.today()
+    # "Overdue" = non restituito e scaduto (o già marcato in ritardo)
     return db.query(models.Loan).filter(
-        models.Loan.status == "in_ritardo"
+        and_(
+            models.Loan.status.in_(["in_corso", "in_ritardo"]),
+            models.Loan.expected_return_date < today,
+        )
     ).all()
 
 def count_active_user_loans(db: Session, user_id: int) -> int:
@@ -84,64 +128,94 @@ def count_active_user_loans(db: Session, user_id: int) -> int:
     ).count()
 
 def create_loan(db: Session, loan: schemas.LoanCreate):
+    _auto_update_overdue_status(db)
+
     # Check if user has reached max loans
     active_loans = count_active_user_loans(db, loan.user_id)
     if active_loans >= settings.MAX_LOANS_PER_USER:
         raise ValueError(f"Hai raggiunto il limite di {settings.MAX_LOANS_PER_USER} prestiti simultanei. Restituisci un libro prima di prenotarne altri.")
     
-    # Check book availability
-    book = get_book(db, loan.book_id)
-    if not book or book.available_copies <= 0:
-        raise ValueError("Libro non disponibile")
-    
-    # Create loan
-    db_loan = models.Loan(**loan.model_dump())
-    book.available_copies -= 1
-    
-    db.add(db_loan)
-    db.commit()
-    db.refresh(db_loan)
-    return db_loan
+    # Concorrenza: blocca la riga del libro (SELECT ... FOR UPDATE)
+    try:
+        with db.begin():
+            book = (
+                db.query(models.Book)
+                .filter(models.Book.id == loan.book_id)
+                .with_for_update()
+                .first()
+            )
+            if not book or book.available_copies <= 0:
+                raise ValueError("Libro non disponibile")
+
+            start = date.today()
+            expected = start + timedelta(days=settings.DEFAULT_LOAN_DAYS)
+
+            db_loan = models.Loan(
+                user_id=loan.user_id,
+                book_id=loan.book_id,
+                start_date=start,
+                expected_return_date=expected,
+                status="in_corso",
+            )
+
+            book.available_copies -= 1
+            db.add(db_loan)
+
+        # Dopo il commit (automatico) ricarica
+        db.refresh(db_loan)
+        return db_loan
+    except ValueError:
+        # Le ValueError vanno propagate così come sono
+        raise
+    except Exception as e:
+        db.rollback()
+        raise
 
 def return_loan(db: Session, loan_id: int, return_date: date):
-    loan = get_loan(db, loan_id)
-    if not loan:
-        raise ValueError("Prestito non trovato")
-    
-    if loan.status == "restituito":
-        raise ValueError("Libro già restituito")
-    
-    # Calculate penalty
-    penalty = Decimal("0.0")
-    if return_date > loan.expected_return_date:
-        days_late = (return_date - loan.expected_return_date).days
-        penalty = Decimal(str(days_late * settings.PENALTY_PER_DAY))
-    
-    # Update loan
-    loan.actual_return_date = return_date
-    loan.status = "restituito"
-    loan.penalty_amount = penalty
-    
-    # Update book availability
-    book = get_book(db, loan.book_id)
-    book.available_copies += 1
-    
-    db.commit()
-    db.refresh(loan)
-    return loan
+    _auto_update_overdue_status(db)
+
+    try:
+        with db.begin():
+            # Blocca il prestito per evitare doppie restituzioni concorrenti
+            loan = (
+                db.query(models.Loan)
+                .filter(models.Loan.id == loan_id)
+                .with_for_update()
+                .first()
+            )
+            if not loan:
+                raise ValueError("Prestito non trovato")
+            if loan.status == "restituito":
+                raise ValueError("Libro già restituito")
+
+            # Calcolo penale
+            penalty = Decimal("0.0")
+            if return_date > loan.expected_return_date:
+                days_late = (return_date - loan.expected_return_date).days
+                penalty = Decimal(str(days_late * settings.PENALTY_PER_DAY))
+
+            loan.actual_return_date = return_date
+            loan.status = "restituito"
+            loan.penalty_amount = penalty
+
+            # Aggiorna disponibilità libro (lock)
+            book = (
+                db.query(models.Book)
+                .filter(models.Book.id == loan.book_id)
+                .with_for_update()
+                .first()
+            )
+            if book:
+                book.available_copies += 1
+
+        db.refresh(loan)
+        return loan
+    except ValueError:
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 def update_overdue_status(db: Session):
-    """Update status of overdue loans"""
-    today = date.today()
-    overdue_loans = db.query(models.Loan).filter(
-        and_(
-            models.Loan.status == "in_corso",
-            models.Loan.expected_return_date < today
-        )
-    ).all()
-    
-    for loan in overdue_loans:
-        loan.status = "in_ritardo"
-    
-    db.commit()
-    return len(overdue_loans)
+    """Manteniamo l'endpoint per compatibilità, ma non è più necessario chiamarlo manualmente."""
+    return _auto_update_overdue_status(db)

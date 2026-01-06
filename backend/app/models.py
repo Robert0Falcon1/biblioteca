@@ -26,6 +26,8 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     registration_date = Column(Date, nullable=False, default=datetime.utcnow().date)
     is_staff = Column(Boolean, default=False)
+    # Password hash per autenticazione server-side (bcrypt)
+    password_hash = Column(String(255), nullable=False, default="")
     
     loans = relationship("Loan", back_populates="user")
 

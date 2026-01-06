@@ -30,6 +30,7 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     is_staff: bool = False
+    password: str = Field(..., min_length=6, max_length=128)
 
 class User(UserBase):
     id: int
@@ -43,7 +44,20 @@ class User(UserBase):
 class LoanCreate(BaseModel):
     user_id: int
     book_id: int
-    expected_return_date: date
+    # Gestita dal backend (30 giorni); il client può ometterla.
+    expected_return_date: Optional[date] = None
+
+
+# Auth Schemas
+class LoginRequest(BaseModel):
+    library_card: str
+    password: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: User
 
 class LoanReturn(BaseModel):
     actual_return_date: date

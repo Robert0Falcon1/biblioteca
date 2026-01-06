@@ -19,14 +19,23 @@
               required
             />
           </div>
+          <div class="form-group">
+            <input
+              type="password"
+              id="password"
+              v-model="password"
+              placeholder="Password"
+              required
+            />
+          </div>
           <button type="submit" class="btn btn-primary mt-3" :disabled="loading">
             {{ loading ? 'Caricamento...' : 'Accedi' }}
           </button>
           <p v-if="error" class="error">{{ error }}</p>
         </form>
         <p class="info-text">
-          Inserisci il numero della tua tessera biblioteca per accedere. 
-          Il personale può usare le credenziali staff.
+          Inserisci tessera e password per accedere.
+          (Dati demo dal seed: utenti LIB00x / password <strong>biblioteca123</strong> | staff STAFF00x / password <strong>staff123</strong>)
         </p>
       </div>
     </div>
@@ -45,6 +54,7 @@ export default {
     const router = useRouter()
     const authStore = useAuthStore()
     const libraryCard = ref('')
+    const password = ref('')
     const loading = ref(false)
     const error = ref('')
 
@@ -61,10 +71,11 @@ export default {
       error.value = ''
 
       try {
-        const user = await api.getUserByCard(libraryCard.value.trim())
-        
-        // Salva l'utente nello store
-        authStore.login(user)
+        const result = await api.login(libraryCard.value.trim(), password.value)
+        const user = result.user
+        const token = result.access_token
+
+        authStore.login(user, token)
         
         // Redirect basato sul tipo di utente
         if (user.is_staff) {
@@ -81,6 +92,7 @@ export default {
 
     return {
       libraryCard,
+      password,
       loading,
       error,
       handleUserLogin,

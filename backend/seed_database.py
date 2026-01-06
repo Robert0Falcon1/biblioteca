@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, engine
 from app import models
+from app.security import hash_password
 
 # Dati di esempio
 BOOKS_DATA = [
@@ -35,12 +36,12 @@ BOOKS_DATA = [
 ]
 
 USERS_DATA = [
-    {"library_card": "LIB001", "first_name": "Marco", "last_name": "Di Pasquale", "email": "marco.di.pasquale@email.it", "is_staff": False},
-    {"library_card": "LIB002", "first_name": "Eldar", "last_name": "Dedic", "email": "eldar.dedic@email.it", "is_staff": False},
-    {"library_card": "LIB003", "first_name": "Francesco", "last_name": "Gallo", "email": "francesco.gallo@email.it", "is_staff": False},
-    {"library_card": "LIB004", "first_name": "Andrea", "last_name": "Calabrò", "email": "andrea.calabro@email.it", "is_staff": False},
-    {"library_card": "STAFF001", "first_name": "Roberto", "last_name": "Falconi", "email": "roberto.falconi@biblioteca.it", "is_staff": True},
-    {"library_card": "STAFF002", "first_name": "Carlotta", "last_name": "Forlino", "email": "carlotta.forlino@biblioteca.it", "is_staff": True},
+    {"library_card": "LIB001", "first_name": "Marco", "last_name": "Di Pasquale", "email": "marco.di.pasquale@email.it", "is_staff": False, "password": "biblioteca123"},
+    {"library_card": "LIB002", "first_name": "Eldar", "last_name": "Dedic", "email": "eldar.dedic@email.it", "is_staff": False, "password": "biblioteca123"},
+    {"library_card": "LIB003", "first_name": "Francesco", "last_name": "Gallo", "email": "francesco.gallo@email.it", "is_staff": False, "password": "biblioteca123"},
+    {"library_card": "LIB004", "first_name": "Andrea", "last_name": "Calabrò", "email": "andrea.calabro@email.it", "is_staff": False, "password": "biblioteca123"},
+    {"library_card": "STAFF001", "first_name": "Roberto", "last_name": "Falconi", "email": "roberto.falconi@biblioteca.it", "is_staff": True, "password": "staff123"},
+    {"library_card": "STAFF002", "first_name": "Carlotta", "last_name": "Forlino", "email": "carlotta.forlino@biblioteca.it", "is_staff": True, "password": "staff123"},
 ]
 
 def seed_database():
@@ -73,8 +74,10 @@ def seed_database():
         users = []
         for user_data in USERS_DATA:
             registration_days_ago = random.randint(180, 365)
+            plain_password = user_data.pop("password")
             user = models.User(
                 **user_data,
+                password_hash=hash_password(plain_password),
                 registration_date=date.today() - timedelta(days=registration_days_ago)
             )
             db.add(user)
